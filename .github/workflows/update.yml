@@ -1,0 +1,102 @@
+name: Update Lottery Data
+on:
+  schedule:
+    - cron: '45 13 * * *'
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install beautifulsoup4 requests
+      - run: |
+          python - << 'EOF'
+          import json, os, re, xml.etree.ElementTree as ET
+          from datetime import timedelta
+          from email.utils import parsedate_to_datetime
+          import requests
+          from bs4 import BeautifulSoup
+
+          HEADERS = {
+              "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+          }
+
+          seen = {}
+          if os.path.exists("latest.json"):
+              try:
+                  for r in json.load(open("latest.json", encoding="utf-8")).get("draws", []):
+                      if r.get("date") and len(r.get("main", [])) == 6:
+                          seen[r["date"]] = r
+              except Exception:
+                  pass
+
+          for r in [
+              {"date": "2026/12/04", "period": "115111", "main": [13, 42, 27, 18, 35, 28], "special": 44},
+              {"date": "2026/12/08", "period": "115112", "main": [40, 45, 13, 12, 44, 7], "special": 33},
+              {"date": "2026/12/11", "period": "115113", "main": [8, 21, 25, 39, 48, 49], "special": 38},
+          ]:
+              seen.setdefault(r["date"], r)
+
+          try:
+              resp = requests.get("https://lotto.ctbcbank.com/result_all.htm", headers=HEADERS, timeout=15)
+              resp.encoding = resp.apparent_encoding or "utf-8"
+              txt = BeautifulSoup(resp.text, "html.parser").get_text(" ", strip=True)
+              m = re.search(r"大樂透.*?第(\d+)\s*期.*?民國\s*(\d+)\s*年\s*(\d+)\s*月\s*(\d+)\s*日.*?特別號：\s*(\d+).*?依開出順序排列：\s*(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)", txt)
+              if m:
+                  period, roc_y, mon, day, sp, *ns = m.groups()
+                  d = f"{int(roc_y)+1911}/{int(mon):02d}/{int(day):02d}"
+                  main = [int(x) for x in ns]
+                  spv = int(sp)
+                  if len(set(main)) == 6 and all(1 <= x <= 49 for x in main) and 1 <= spv <= 49 and spv not in main:
+                      seen[d] = {"date": d, "period": period, "main": main, "special": spv}
+                      print("CTBC OK:", seen[d])
+          except Exception as e:
+              print("CTBC skip:", repr(e))
+
+          try:
+              rss_url = "https://news.google.com/rss/search?q=%E5%A4%A7%E6%A8%82%E9%80%8F+%E9%96%8B%E7%8D%8E+%E7%AC%AC&hl=zh-TW&gl=TW&ceid=TW:zh-Hant"
+              r = requests.get(rss_url, headers=HEADERS, timeout=15)
+              root = ET.fromstring(r.text)
+              for item in root.findall(".//item")[:8]:
+                  title = item.findtext("title") or ""
+                  link = item.findtext("link") or ""
+                  pub = item.findtext("pubDate") or ""
+                  if "大樂透" not in title:
+                      continue
+                  try:
+                      dt_tw = parsedate_to_datetime(pub) + timedelta(hours=8)
+                      d_str = dt_tw.strftime("%Y/%m/%d")
+                  except Exception:
+                      continue
+                  try:
+                      art = requests.get(link, headers=HEADERS, timeout=12, allow_redirects=True)
+                      art.encoding = art.apparent_encoding or "utf-8"
+                      body = BeautifulSoup(art.text, "html.parser").get_text(" ", strip=True)
+                      pm = re.search(r"大樂透\s*第\s*(\d{6,9})\s*期[^0-9]{1,40}(\d{1,2})\s*[、,，\s]\s*(\d{1,2})\s*[、,，\s]\s*(\d{1,2})\s*[、,，\s]\s*(\d{1,2})\s*[、,，\s]\s*(\d{1,2})\s*[、,，\s]\s*(\d{1,2}).*?特別號[^0-9]{0,10}(\d{1,2})", body)
+                      if pm:
+                          period, *ns, sp = pm.groups()
+                          main = [int(x) for x in ns]
+                          spv = int(sp)
+                          if len(set(main)) == 6 and all(1 <= x <= 49 for x in main) and 1 <= spv <= 49 and spv not in main:
+                              seen[d_str] = {"date": d_str, "period": period, "main": main, "special": spv}
+                              print("RSS OK:", seen[d_str])
+                  except Exception:
+                      pass
+          except Exception as e:
+              print("RSS skip:", repr(e))
+
+          draws = [seen[k] for k in sorted(seen.keys())][-80:]
+          with open("latest.json", "w", encoding="utf-8") as f:
+              json.dump({"draws": draws}, f, ensure_ascii=False, indent=2)
+          print("Saved draws:", len(draws), "latest:", draws[-1])
+          EOF
+      - run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add latest.json
+          git diff --staged --quiet || (git commit -m "Auto update Lottery" && git push)
